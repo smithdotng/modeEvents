@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
 import { connectDB } from '@/lib/mongodb';
+import { sendMails, mailProblem, mailFrom } from '@/lib/mailer';
 import Event from '@/models/Event';
 import Attendee from '@/models/Attendee';
 
@@ -12,15 +13,22 @@ import Attendee from '@/models/Attendee';
  * Sends attendees their own QR entry pass.
  *
  * email    — one personalised message each, with the QR embedded as a hosted
- *            image plus a link to the pass. Sent through Resend's batch
- *            endpoint where available, since one call per guest would hit the
- *            rate limit on a list of any size.
+ *            image plus a link to the pass. Every pass is different, so there
+ *            is no way to collapse these into one send: a list of 150 is 150
+ *            conversations with the mail server. More than fits in one request,
+ *            so the route sends what it can inside a time budget and returns
+ *            the ids it did not reach in `remaining`, which the caller sends
+ *            straight back. Nobody is silently skipped.
  * whatsapp — wa.me cannot carry an attachment, so this returns a link per
  *            guest for the browser to open; the message contains their
  *            personal pass URL.
  */
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
+
+// Leave room inside the function's own limit to finish the response.
+const SEND_BUDGET_MS = 45000;
 
 /**
  * Work out the public origin for links and images.
@@ -141,12 +149,9 @@ export async function POST(req, { params }) {
 
   // ── Email ───────────────────────────────────────────────────────────────
   if (channel === 'email') {
-    if (!process.env.RESEND_API_KEY) {
-      return NextResponse.json({ error: 'Email not configured — add RESEND_API_KEY.' }, { status: 500 });
-    }
-    const { Resend } = await import('resend');
-    const resend = new Resend(process.env.RESEND_API_KEY);
-    const from = process.env.RESEND_FROM_EMAIL || 'Mode Events <onboarding@resend.dev>';
+    const problem = mailProblem();
+    if (problem) return NextResponse.json({ error: problem }, { status: 500 });
+    const from = mailFrom();
 
     const withEmail = attendees.filter(a => a.email?.trim());
     const noEmail = attendees.length - withEmail.length;
@@ -163,39 +168,22 @@ export async function POST(req, { params }) {
       to: a.email,
       subject: `Your entry pass — ${event.title}`,
       html: ticketEmail({ attendee: a, event, origin }),
+      meta: String(a._id),     // so a failure can be traced back to a person
     }));
 
-    const errors = [];
-    let sent = 0;
+    const { sent, errors, remaining, timedOut } = await sendMails(messages, {
+      budgetMs: SEND_BUDGET_MS,
+    });
 
-    // Each pass is personalised, so these cannot share one send. Resend's
-    // batch endpoint takes up to 100 distinct messages per call; without it,
-    // one call per guest would trip the rate limit, so the fallback paces.
-    const canBatch = typeof resend.batch?.send === 'function';
-    if (canBatch) {
-      for (let i = 0; i < messages.length; i += 100) {
-        const chunk = messages.slice(i, i + 100);
-        try {
-          const res = await resend.batch.send(chunk);
-          if (res?.error) errors.push(res.error.message || String(res.error));
-          else sent += chunk.length;
-        } catch (e) {
-          errors.push(e.message);
-        }
-      }
-    } else {
-      for (const m of messages) {
-        try {
-          await resend.emails.send(m);
-          sent++;
-        } catch (e) {
-          errors.push(`${m.to}: ${e.message}`);
-        }
-        await new Promise(r => setTimeout(r, 600)); // stay under the rate limit
-      }
-    }
-
-    return NextResponse.json({ channel: 'email', sent, noEmail, errors });
+    return NextResponse.json({
+      channel: 'email',
+      sent,
+      noEmail,
+      // Who to try again for — the caller posts these straight back.
+      remaining,
+      timedOut,
+      errors: errors.map(e => `${e.to}: ${e.error}`),
+    });
   }
 
   return NextResponse.json({ error: 'Unknown channel' }, { status: 400 });

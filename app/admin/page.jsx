@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { useSession } from 'next-auth/react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
+import MailStatus from '@/components/MailStatus';
 
 function isSuperadmin(session) {
   if (!session?.user) return false;
@@ -123,6 +124,9 @@ export default function AdminDashboard() {
             </div>
           ))}
         </div>
+
+        {/* Mail health — passes and resets all leave through here */}
+        <MailStatus />
 
         {/* Filters + search */}
         <div className="bg-[#f2f1eb] border border-[#c0bfb9] rounded-2xl p-5 flex flex-col sm:flex-row gap-3 items-start sm:items-center justify-between">

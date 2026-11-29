@@ -26,8 +26,22 @@ const UserSchema = new mongoose.Schema(
       enum: ['user', 'superadmin'],
       default: 'user',
     },
+
+    /**
+     * Password reset. Only the SHA-256 hash of the emailed token is kept, and
+     * `select: false` keeps these fields out of every ordinary query —
+     * including the one NextAuth runs on sign-in — so they cannot leak through
+     * an API route that returns a user object.
+     */
+    resetTokenHash: { type: String, select: false },
+    resetTokenExpires: { type: Date, select: false },
+    resetTokenSentAt: { type: Date, select: false },
   },
   { timestamps: true }
 );
+
+// Reset links are looked up by hash, so that lookup wants an index. Sparse,
+// because almost no user has a live token at any one moment.
+UserSchema.index({ resetTokenHash: 1 }, { sparse: true });
 
 export default mongoose.models.User || mongoose.model('User', UserSchema);

@@ -17,26 +17,76 @@ export default function SendTicketsModal({ eventId, eventTitle, attendees, onClo
   const [result, setResult] = useState(null);     // email outcome
   const [contacts, setContacts] = useState(null); // whatsapp list
   const [done, setDone] = useState({});           // whatsapp: id -> true
+  const [progress, setProgress] = useState(null); // email: { sent, total }
 
   const ids = attendees.map(a => a._id);
   const withEmail = attendees.filter(a => a.email?.trim()).length;
   const withPhone = attendees.filter(a => a.phone?.trim()).length;
   const many = attendees.length > 1;
 
+  async function post(body) {
+    const res = await fetch(`/api/events/${eventId}/send-tickets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return { ok: res.ok, data: await res.json() };
+  }
+
   async function send(ch) {
     setBusy(true); setError(''); setChannel(ch);
-    try {
-      const res = await fetch(`/api/events/${eventId}/send-tickets`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel: ch, attendeeIds: ids }),
-      });
-      const data = await res.json();
-      if (!res.ok) { setError(data.error || 'Something went wrong.'); setBusy(false); return; }
-      if (ch === 'email') setResult(data); else setContacts(data);
-    } catch (e) {
-      setError(e.message);
+
+    if (ch === 'whatsapp') {
+      try {
+        const { ok, data } = await post({ channel: 'whatsapp', attendeeIds: ids });
+        if (!ok) setError(data.error || 'Something went wrong.');
+        else setContacts(data);
+      } catch (e) {
+        setError(e.message);
+      }
+      setBusy(false);
+      return;
     }
+
+    // Email. Every pass is a separate message to the mail server, so a long
+    // list does not fit in one request. The server sends what it can and hands
+    // back whoever it did not reach; we post those straight back until the
+    // list is empty, so the organiser clicks once.
+    let pending = ids;
+    const totals = { sent: 0, noEmail: 0, errors: [] };
+    setProgress({ sent: 0, total: withEmail });
+
+    try {
+      for (let round = 0; pending.length && round < 40; round++) {
+        const { ok, data } = await post({ channel: 'email', attendeeIds: pending });
+        if (!ok) {
+          // Anything already sent still counts, so report it rather than
+          // throwing the whole run away.
+          if (totals.sent === 0) { setError(data.error || 'Something went wrong.'); setBusy(false); return; }
+          totals.errors.push(data.error || 'The run stopped early.');
+          break;
+        }
+
+        totals.sent += data.sent || 0;
+        if (round === 0) totals.noEmail = data.noEmail || 0;
+        if (data.errors?.length) totals.errors.push(...data.errors);
+        setProgress({ sent: totals.sent, total: withEmail });
+
+        const next = data.remaining || [];
+        // A round that sent nothing and left the list the same length is stuck;
+        // stop rather than spin.
+        if (next.length >= pending.length && !data.sent) {
+          totals.errors.push('Sending stalled — the mail server stopped accepting messages.');
+          break;
+        }
+        pending = next;
+      }
+      setResult(totals);
+    } catch (e) {
+      if (totals.sent > 0) setResult({ ...totals, errors: [...totals.errors, e.message] });
+      else setError(e.message);
+    }
+    setProgress(null);
     setBusy(false);
   }
 
@@ -109,7 +159,28 @@ export default function SendTicketsModal({ eventId, eventTitle, attendees, onClo
                 </p>
               )}
 
-              {busy && <p className="text-sm text-[#546048]">Sending…</p>}
+              {busy && (
+                <div className="space-y-2">
+                  <p className="text-sm text-[#546048]">
+                    {progress
+                      ? `Sending… ${progress.sent} of ${progress.total}`
+                      : 'Sending…'}
+                  </p>
+                  {progress?.total > 0 && (
+                    <div className="h-1.5 bg-[#dddcd7] rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-[#7ab648] transition-all duration-500"
+                        style={{ width: `${Math.round((progress.sent / progress.total) * 100)}%` }}
+                      />
+                    </div>
+                  )}
+                  {progress?.total > 20 && (
+                    <p className="text-xs text-[#546048]">
+                      A list this size takes a minute or two. Keep this open.
+                    </p>
+                  )}
+                </div>
+              )}
             </>
           )}
 

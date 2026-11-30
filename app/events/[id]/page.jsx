@@ -10,6 +10,7 @@ import EditEventPanel from '@/components/EditEventPanel';
 import { getFormFields, formatAnswer, CORE_KEYS } from '@/lib/formFields';
 import { checkInWindow, checkInMessage } from '@/lib/checkIn';
 import { buildAnalyses, attendanceSummary, attendeeRows, breakdownRows } from '@/lib/analysis';
+import { buildWorkbook } from '@/lib/workbook';
 import BreakdownTable from '@/components/BreakdownTable';
 
 // CSV cells: escape embedded quotes so answers with punctuation survive Excel.
@@ -150,6 +151,8 @@ export default function ManageEventPage() {
   const [tab, setTab] = useState('overview');
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('all');   // all | present | absent
+  const [exporting, setExporting] = useState('');      // filename being built
+  const [exportError, setExportError] = useState('');
 
   // Modals + edit mode
   const [showBroadcast, setShowBroadcast] = useState(false);
@@ -249,6 +252,38 @@ export default function ManageEventPage() {
   function downloadCSV() {
     const suffix = status === 'all' ? '' : `-${status}`;
     downloadRows(attendeeRows(filtered, customFields), `attendees-${event?.uniqueCode}${suffix}.csv`);
+  }
+
+  /**
+   * The Excel version: colour-coded and marked mode-events.space.
+   *
+   * The spreadsheet library is a megabyte, so it is fetched on the click
+   * rather than on page load — hence the wait state.
+   */
+  async function downloadExcel({ rows, heading, analyses: sheets = [], filename }) {
+    setExporting(filename);
+    setExportError('');
+    try {
+      const buffer = await buildWorkbook({
+        event,
+        attendees: rows,
+        customFields,
+        analyses: sheets,
+        heading,
+      });
+      const blob = new Blob([buffer], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setExportError(`Could not build the spreadsheet: ${e.message}`);
+    }
+    setExporting('');
   }
 
   const publicURL = typeof window !== 'undefined' ? `${window.location.origin}/e/${event?.uniqueCode}` : '';
@@ -465,16 +500,28 @@ export default function ManageEventPage() {
               className="flex-1 min-w-48"
             />
             <button
+              onClick={() => downloadExcel({
+                rows: filtered,
+                heading: STATUS_FILTERS.find(f => f.id === status)?.label || 'Guest list',
+                filename: `attendees-${event?.uniqueCode}${status === 'all' ? '' : `-${status}`}.xlsx`,
+              })}
+              disabled={filtered.length === 0 || !!exporting}
+              title={
+                status === 'present' ? 'Colour-coded Excel file of the guests who checked in'
+                  : status === 'absent' ? 'Colour-coded Excel file of the guests who did not turn up'
+                  : 'Colour-coded Excel file of the whole guest list'
+              }
+              className="px-4 py-2 rounded-xl text-sm font-bold border border-[#2a3b19] text-[#2a3b19] hover:bg-[#2a3b19] hover:text-white transition-all whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {exporting ? 'Building…' : `⬇ Excel${status === 'all' ? '' : ` (${filtered.length})`}`}
+            </button>
+            <button
               onClick={downloadCSV}
               disabled={filtered.length === 0}
-              title={
-                status === 'present' ? 'Downloads only the guests who checked in'
-                  : status === 'absent' ? 'Downloads only the guests who did not turn up'
-                  : 'Downloads the whole guest list'
-              }
+              title="Plain CSV — no colour, for importing elsewhere"
               className="px-4 py-2 rounded-xl text-sm font-bold border border-[#c0bfb9] text-[#546048] hover:text-[#2a3b19] hover:border-[#2a3b19] transition-all whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              ⬇ Export CSV{status === 'all' ? '' : ` (${filtered.length})`}
+              ⬇ CSV
             </button>
             <button
               onClick={() => setTicketTargets(filtered)}
@@ -733,37 +780,55 @@ export default function ManageEventPage() {
           </div>
 
           {attendees.length > 0 && (
-            <div className="bg-[#f2f1eb] border border-[#c0bfb9] rounded-2xl p-5 flex flex-wrap gap-2 items-center">
-              <p className="text-sm text-[#546048] mr-auto">Download the guest list</p>
-              <button
-                onClick={() => downloadRows(
-                  attendeeRows(attendees.filter(a => a.checkedIn), customFields),
-                  `checked-in-${event?.uniqueCode}.csv`,
-                )}
-                disabled={summary.present === 0}
-                className="px-4 py-2 rounded-xl text-sm font-bold border border-[#c0bfb9] text-[#546048] hover:border-[#2a3b19] hover:text-[#2a3b19] transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-              >
-                ⬇ Checked in ({summary.present})
-              </button>
-              <button
-                onClick={() => downloadRows(
-                  attendeeRows(attendees.filter(a => !a.checkedIn), customFields),
-                  `absent-${event?.uniqueCode}.csv`,
-                )}
-                disabled={summary.absent === 0}
-                className="px-4 py-2 rounded-xl text-sm font-bold border border-[#c0bfb9] text-[#546048] hover:border-[#2a3b19] hover:text-[#2a3b19] transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-              >
-                ⬇ Absent ({summary.absent})
-              </button>
-              <button
-                onClick={() => downloadRows(
-                  attendeeRows(attendees, customFields),
-                  `attendees-${event?.uniqueCode}.csv`,
-                )}
-                className="px-4 py-2 rounded-xl text-sm font-bold border border-[#c0bfb9] text-[#546048] hover:border-[#2a3b19] hover:text-[#2a3b19] transition-all"
-              >
-                ⬇ Everyone ({summary.registered})
-              </button>
+            <div className="bg-[#f2f1eb] border border-[#c0bfb9] rounded-2xl p-5 space-y-3">
+              <div className="flex flex-wrap gap-3 items-center">
+                <div className="mr-auto min-w-0">
+                  <p className="font-bold text-[#1c2410]">Attendance report</p>
+                  <p className="text-xs text-[#546048] mt-0.5">
+                    Colour-coded Excel, marked mode-events.space — the guest
+                    list plus every breakdown on this page, one sheet each.
+                  </p>
+                </div>
+                <button
+                  onClick={() => downloadExcel({
+                    rows: attendees,
+                    heading: 'Full guest list',
+                    analyses,
+                    filename: `attendance-report-${event?.uniqueCode}.xlsx`,
+                  })}
+                  disabled={!!exporting}
+                  className="px-4 py-2 rounded-xl text-sm font-bold bg-[#2a3b19] text-white hover:opacity-90 transition-opacity disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                >
+                  {exporting ? 'Building…' : '⬇ Excel report'}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap gap-2 items-center border-t border-[#c0bfb9] pt-3">
+                <p className="text-sm text-[#546048] mr-auto">Just the guest list</p>
+                {[
+                  { id: 'present', label: 'Checked in', rows: attendees.filter(a => a.checkedIn), n: summary.present },
+                  { id: 'absent',  label: 'Absent',     rows: attendees.filter(a => !a.checkedIn), n: summary.absent },
+                ].map(b => (
+                  <button
+                    key={b.id}
+                    onClick={() => downloadExcel({
+                      rows: b.rows,
+                      heading: b.label,
+                      filename: `${b.id}-${event?.uniqueCode}.xlsx`,
+                    })}
+                    disabled={b.n === 0 || !!exporting}
+                    className="px-4 py-2 rounded-xl text-sm font-bold border border-[#c0bfb9] text-[#546048] hover:border-[#2a3b19] hover:text-[#2a3b19] transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    ⬇ {b.label} ({b.n})
+                  </button>
+                ))}
+              </div>
+
+              {exportError && (
+                <p className="text-sm text-red-500 bg-red-500/10 border border-red-500/30 rounded-xl px-4 py-2">
+                  {exportError}
+                </p>
+              )}
             </div>
           )}
 

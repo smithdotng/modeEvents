@@ -9,9 +9,30 @@ import SendTicketsModal from '@/components/SendTicketsModal';
 import EditEventPanel from '@/components/EditEventPanel';
 import { getFormFields, formatAnswer, CORE_KEYS } from '@/lib/formFields';
 import { checkInWindow, checkInMessage } from '@/lib/checkIn';
+import { buildAnalyses, attendanceSummary, attendeeRows, breakdownRows } from '@/lib/analysis';
+import BreakdownTable from '@/components/BreakdownTable';
 
 // CSV cells: escape embedded quotes so answers with punctuation survive Excel.
 const csvCell = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+
+/** Turn rows into a file the browser downloads. */
+function downloadRows(rows, filename) {
+  const blob = new Blob([rows.map(r => r.map(csvCell).join(',')).join('\n')], {
+    type: 'text/csv;charset=utf-8',
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+const STATUS_FILTERS = [
+  { id: 'all',     label: 'Everyone' },
+  { id: 'present', label: '✓ Checked in' },
+  { id: 'absent',  label: 'Absent' },
+];
 
 // Renders one custom answer inside the host's expanded attendee row.
 function AnswerValue({ response: r }) {
@@ -116,6 +137,7 @@ const TABS = [
   { id: 'overview',  label: 'Overview' },
   { id: 'attendees', label: 'Attendees' },
   { id: 'scan',      label: '📷 Scanner' },
+  { id: 'analysis',  label: '📊 Analysis' },
   { id: 'message',   label: '✉️ Message' },
   { id: 'avatars',   label: 'Cards' },
 ];
@@ -127,6 +149,7 @@ export default function ManageEventPage() {
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState('overview');
   const [search, setSearch] = useState('');
+  const [status, setStatus] = useState('all');   // all | present | absent
 
   // Modals + edit mode
   const [showBroadcast, setShowBroadcast] = useState(false);
@@ -220,33 +243,29 @@ export default function ManageEventPage() {
     ));
   }
 
+  // Exports exactly what the table is showing — the search box and the
+  // checked-in filter both narrow it — so the file always matches what was on
+  // screen when it was asked for.
   function downloadCSV() {
-    const rows = [[
-      'Name', 'Email', 'Phone', 'Ticket Code', 'Checked In', 'Registered',
-      ...customFields.map(f => f.label),
-    ]];
-    attendees.forEach(a => rows.push([
-      a.name, a.email, a.phone || '', a.ticketCode,
-      a.checkedIn ? 'Yes' : 'No',
-      new Date(a.createdAt).toLocaleString(),
-      ...customFields.map(f => formatAnswer((a.responses || []).find(r => r.fieldKey === f.key))),
-    ]));
-    const blob = new Blob([rows.map(r => r.map(csvCell).join(',')).join('\n')], { type: 'text/csv' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url; link.download = `attendees-${event?.uniqueCode}.csv`; link.click();
-    URL.revokeObjectURL(url);
+    const suffix = status === 'all' ? '' : `-${status}`;
+    downloadRows(attendeeRows(filtered, customFields), `attendees-${event?.uniqueCode}${suffix}.csv`);
   }
 
   const publicURL = typeof window !== 'undefined' ? `${window.location.origin}/e/${event?.uniqueCode}` : '';
   const q = search.trim().toLowerCase();
-  const filtered = !q ? attendees : attendees.filter(a =>
+  const matchesSearch = !q ? attendees : attendees.filter(a =>
     a.name.toLowerCase().includes(q) ||
     a.email.toLowerCase().includes(q) ||
     a.ticketCode.toLowerCase().includes(q) ||
     (a.responses || []).some(r => formatAnswer(r).toLowerCase().includes(q))
   );
+  const filtered = status === 'all'
+    ? matchesSearch
+    : matchesSearch.filter(a => (status === 'present' ? a.checkedIn : !a.checkedIn));
+
   const checkedIn = attendees.filter(a => a.checkedIn).length;
+  const analyses = useMemo(() => buildAnalyses(event, attendees), [event, attendees]);
+  const summary = useMemo(() => attendanceSummary(attendees), [attendees]);
 
   if (loading) return (
     <div className="max-w-5xl mx-auto px-4 py-10 space-y-4">
@@ -415,6 +434,29 @@ export default function ManageEventPage() {
             error={checkInError}
           />
 
+          {/* Who to show. The table, the count, the export and the pass
+              sender all follow this, so "the absentees" is one click. */}
+          <div className="flex gap-2 flex-wrap">
+            {STATUS_FILTERS.map(f => {
+              const n = f.id === 'all' ? attendees.length
+                : f.id === 'present' ? checkedIn
+                : attendees.length - checkedIn;
+              return (
+                <button
+                  key={f.id}
+                  onClick={() => setStatus(f.id)}
+                  className={`px-4 py-1.5 rounded-lg text-sm font-semibold transition-all ${
+                    status === f.id
+                      ? 'bg-[#2a3b19] text-white'
+                      : 'border border-[#c0bfb9] text-[#546048] hover:border-[#2a3b19] hover:text-[#2a3b19]'
+                  }`}
+                >
+                  {f.label} ({n})
+                </button>
+              );
+            })}
+          </div>
+
           <div className="flex gap-3 flex-wrap">
             <input
               placeholder="Search name, email, ticket or answers…"
@@ -424,9 +466,15 @@ export default function ManageEventPage() {
             />
             <button
               onClick={downloadCSV}
-              className="px-4 py-2 rounded-xl text-sm font-bold border border-[#c0bfb9] text-[#546048] hover:text-[#2a3b19] hover:border-[#2a3b19] transition-all whitespace-nowrap"
+              disabled={filtered.length === 0}
+              title={
+                status === 'present' ? 'Downloads only the guests who checked in'
+                  : status === 'absent' ? 'Downloads only the guests who did not turn up'
+                  : 'Downloads the whole guest list'
+              }
+              className="px-4 py-2 rounded-xl text-sm font-bold border border-[#c0bfb9] text-[#546048] hover:text-[#2a3b19] hover:border-[#2a3b19] transition-all whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              ⬇ Export CSV
+              ⬇ Export CSV{status === 'all' ? '' : ` (${filtered.length})`}
             </button>
             <button
               onClick={() => setTicketTargets(filtered)}
@@ -652,6 +700,98 @@ export default function ManageEventPage() {
                   </div>
                 ))}
               </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ── Analysis ── */}
+      {tab === 'analysis' && (
+        <div className="space-y-4">
+          <div className="bg-[#f2f1eb] border border-[#c0bfb9] rounded-2xl p-5">
+            <h2 className="font-extrabold text-[#1c2410] mb-1">Attendance</h2>
+            <p className="text-sm text-[#546048]">
+              Who registered, who turned up, and how that splits across the
+              questions your form asked.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            {[
+              { label: 'Registered', value: summary.registered, color: 'text-[#1c2410]' },
+              { label: 'Turned up',  value: summary.present,    color: 'text-[#7ab648]' },
+              { label: 'Absent',     value: summary.absent,     color: 'text-[#546048]' },
+              { label: 'Turnout',    value: `${summary.rate}%`, color: 'text-[#2a3b19]' },
+            ].map(s => (
+              <div key={s.label} className="bg-[#f2f1eb] border border-[#c0bfb9] rounded-2xl p-5">
+                <div className={`text-3xl font-extrabold ${s.color}`}>{s.value}</div>
+                <div className="text-xs text-[#546048] font-semibold uppercase tracking-wider mt-1">
+                  {s.label}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {attendees.length > 0 && (
+            <div className="bg-[#f2f1eb] border border-[#c0bfb9] rounded-2xl p-5 flex flex-wrap gap-2 items-center">
+              <p className="text-sm text-[#546048] mr-auto">Download the guest list</p>
+              <button
+                onClick={() => downloadRows(
+                  attendeeRows(attendees.filter(a => a.checkedIn), customFields),
+                  `checked-in-${event?.uniqueCode}.csv`,
+                )}
+                disabled={summary.present === 0}
+                className="px-4 py-2 rounded-xl text-sm font-bold border border-[#c0bfb9] text-[#546048] hover:border-[#2a3b19] hover:text-[#2a3b19] transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                ⬇ Checked in ({summary.present})
+              </button>
+              <button
+                onClick={() => downloadRows(
+                  attendeeRows(attendees.filter(a => !a.checkedIn), customFields),
+                  `absent-${event?.uniqueCode}.csv`,
+                )}
+                disabled={summary.absent === 0}
+                className="px-4 py-2 rounded-xl text-sm font-bold border border-[#c0bfb9] text-[#546048] hover:border-[#2a3b19] hover:text-[#2a3b19] transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                ⬇ Absent ({summary.absent})
+              </button>
+              <button
+                onClick={() => downloadRows(
+                  attendeeRows(attendees, customFields),
+                  `attendees-${event?.uniqueCode}.csv`,
+                )}
+                className="px-4 py-2 rounded-xl text-sm font-bold border border-[#c0bfb9] text-[#546048] hover:border-[#2a3b19] hover:text-[#2a3b19] transition-all"
+              >
+                ⬇ Everyone ({summary.registered})
+              </button>
+            </div>
+          )}
+
+          {analyses.map(a => (
+            <BreakdownTable
+              key={a.key}
+              analysis={a}
+              onDownload={() => downloadRows(breakdownRows(a), `${a.key}-attendance-${event?.uniqueCode}.csv`)}
+            />
+          ))}
+
+          {attendees.length === 0 && (
+            <div className="bg-[#f2f1eb] border border-[#c0bfb9] rounded-2xl p-8 text-center">
+              <p className="text-3xl mb-2">📊</p>
+              <p className="text-sm text-[#546048]">
+                Nothing to analyse yet — this will fill in as people register.
+              </p>
+            </div>
+          )}
+
+          {attendees.length > 0 && analyses.length === 0 && (
+            <div className="bg-[#f2f1eb] border border-[#c0bfb9] rounded-2xl p-5">
+              <p className="text-sm text-[#546048] leading-relaxed">
+                Your form has no multiple-choice questions, so there is nothing
+                to break the turnout down by. Add a dropdown, radio or checkbox
+                question — a church, a branch, a ticket type — and the breakdown
+                appears here.
+              </p>
             </div>
           )}
         </div>

@@ -8,6 +8,7 @@ import MessageModal from '@/components/MessageModal';
 import SendTicketsModal from '@/components/SendTicketsModal';
 import EditEventPanel from '@/components/EditEventPanel';
 import { getFormFields, formatAnswer, CORE_KEYS } from '@/lib/formFields';
+import { checkInWindow, checkInMessage } from '@/lib/checkIn';
 
 // CSV cells: escape embedded quotes so answers with punctuation survive Excel.
 const csvCell = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
@@ -56,6 +57,58 @@ function AnswerValue({ response: r }) {
   return <>{formatAnswer(r) || '—'}</>;
 }
 
+/**
+ * Explains a closed door, and offers the way back through it.
+ *
+ * Module scope, not nested in the page component: a component declared inside
+ * another component's body is rebuilt on every render, which remounts its
+ * subtree and throws away focus. That is the bug this project started with.
+ *
+ * Renders nothing while check-in is simply open on schedule — there is no news
+ * then.
+ */
+function CheckInNotice({ window_, onSet, busy, error }) {
+  const closed = !window_.open;
+  const reopened = window_.open && window_.reason === 'reopened';
+  if (!closed && !reopened && !error) return null;
+
+  const cancelled = window_.reason === 'cancelled';
+
+  return (
+    <div
+      className={`rounded-2xl p-5 border ${
+        closed ? 'bg-[#f2f1eb] border-[#c08b19]/50' : 'bg-[#7ab648]/10 border-[#7ab648]/40'
+      }`}
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="font-extrabold text-[#1c2410] flex items-center gap-2">
+            <span>{closed ? '🔒' : '🔓'}</span>
+            {closed ? 'Check-in is closed' : 'Check-in was reopened'}
+          </p>
+          <p className="text-sm text-[#546048] mt-1 leading-relaxed">
+            {checkInMessage(window_)}
+            {closed && !cancelled && ' Reopen it if you still need to correct the record.'}
+            {reopened && ' It will stay open until you close it.'}
+          </p>
+          {error && <p className="text-sm text-red-500 mt-2">{error}</p>}
+        </div>
+
+        {/* A cancelled event is not reopened from here — uncancel it first. */}
+        {!cancelled && (
+          <button
+            onClick={() => onSet(closed ? 'open' : 'auto')}
+            disabled={busy}
+            className="px-4 py-2 rounded-xl text-sm font-bold border border-[#2a3b19] text-[#2a3b19] hover:bg-[#2a3b19] hover:text-white transition-all disabled:opacity-40 disabled:cursor-not-allowed flex-shrink-0"
+          >
+            {busy ? 'Saving…' : closed ? 'Reopen check-in' : 'Close check-in'}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // Dynamically import scanner (uses camera/jsQR — no SSR needed)
 const QRScanner = dynamic(() => import('@/components/QRScanner'), { ssr: false });
 
@@ -81,6 +134,17 @@ export default function ManageEventPage() {
   const [ticketTargets, setTicketTargets] = useState(null); // attendees to send passes to
   const [editing, setEditing] = useState(false);
   const [expanded, setExpanded] = useState({}); // attendeeId → show custom answers
+
+  // Check-in closes on its own 12 hours after the event ends. `now` ticks so a
+  // page left open at the door stops offering buttons the server will refuse.
+  const [now, setNow] = useState(() => new Date());
+  const [checkInBusy, setCheckInBusy] = useState(false);
+  const [checkInError, setCheckInError] = useState('');
+
+  useEffect(() => {
+    const t = setInterval(() => setNow(new Date()), 60000);
+    return () => clearInterval(t);
+  }, []);
 
   useEffect(() => {
     Promise.all([
@@ -112,14 +176,41 @@ export default function ManageEventPage() {
     return [...current, ...retired];
   }, [event, attendees]);
 
+  const checkIn = useMemo(() => checkInWindow(event, now), [event, now]);
+
   async function toggleCheckin(attendeeId, current) {
+    setCheckInError('');
     const res = await fetch(`/api/events/${id}/attendees`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ attendeeId, checkedIn: !current }),
     });
-    const { attendee } = await res.json();
-    setAttendees(prev => prev.map(a => a._id === attendeeId ? { ...a, checkedIn: attendee.checkedIn } : a));
+    const data = await res.json();
+    if (!res.ok) {
+      // Most likely check-in closed while this page was open.
+      setCheckInError(data.error || 'Could not update check-in.');
+      if (data.checkInClosed) setNow(new Date());
+      return;
+    }
+    setAttendees(prev => prev.map(a => a._id === attendeeId ? { ...a, checkedIn: data.attendee.checkedIn } : a));
+  }
+
+  // Reopen check-in after it has closed, or close it early.
+  async function setCheckInOverride(mode) {
+    setCheckInBusy(true); setCheckInError('');
+    try {
+      const res = await fetch(`/api/events/${id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ checkInOverride: mode }),
+      });
+      const data = await res.json();
+      if (!res.ok) setCheckInError(data.error || 'Could not change check-in.');
+      else { setEvent(data.event); setNow(new Date()); }
+    } catch (e) {
+      setCheckInError(e.message);
+    }
+    setCheckInBusy(false);
   }
 
   // Called by QRScanner when a ticket is successfully checked in
@@ -316,6 +407,14 @@ export default function ManageEventPage() {
       {/* ── Attendees ── */}
       {tab === 'attendees' && (
         <div className="space-y-4">
+          {/* Why the check-in buttons below are greyed out, and how to undo that */}
+          <CheckInNotice
+            window_={checkIn}
+            onSet={setCheckInOverride}
+            busy={checkInBusy}
+            error={checkInError}
+          />
+
           <div className="flex gap-3 flex-wrap">
             <input
               placeholder="Search name, email, ticket or answers…"
@@ -386,11 +485,13 @@ export default function ManageEventPage() {
                         <td className="px-4 py-3">
                           <button
                             onClick={() => toggleCheckin(a._id, a.checkedIn)}
-                            className={`px-3 py-1.5 rounded-full text-xs font-bold transition-all whitespace-nowrap ${
+                            disabled={!checkIn.open}
+                            title={checkIn.open ? undefined : checkInMessage(checkIn)}
+                            className={`px-3 py-1.5 rounded-full text-xs font-bold transition-all whitespace-nowrap disabled:cursor-not-allowed ${
                               a.checkedIn
                                 ? 'bg-[#7ab648]/20 text-[#7ab648] border border-[#7ab648]/30'
                                 : 'bg-[#e8e7e1] text-[#546048] border border-[#c0bfb9] hover:border-[#7ab648]/50'
-                            }`}
+                            } ${checkIn.open ? '' : 'opacity-50 hover:border-[#c0bfb9]'}`}
                           >
                             {a.checkedIn ? '✓ Checked in' : 'Mark in'}
                           </button>
@@ -480,7 +581,9 @@ export default function ManageEventPage() {
                     <div className="flex gap-2 pt-1">
                       <button
                         onClick={() => toggleCheckin(a._id, a.checkedIn)}
-                        className="flex-1 py-2 rounded-lg text-xs font-bold border border-[#c0bfb9] text-[#546048] hover:border-[#7ab648] transition-all"
+                        disabled={!checkIn.open}
+                        title={checkIn.open ? undefined : checkInMessage(checkIn)}
+                        className="flex-1 py-2 rounded-lg text-xs font-bold border border-[#c0bfb9] text-[#546048] hover:border-[#7ab648] transition-all disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:border-[#c0bfb9]"
                       >
                         {a.checkedIn ? 'Undo check-in' : 'Check in'}
                       </button>
@@ -515,10 +618,20 @@ export default function ManageEventPage() {
           <div className="bg-[#f2f1eb] border border-[#c0bfb9] rounded-2xl p-5">
             <h2 className="font-extrabold text-[#1c2410] mb-1">QR Check-in Scanner</h2>
             <p className="text-sm text-[#546048]">
-              Scan attendees&apos; QR tickets to check them in. The guest list updates automatically.
+              {checkIn.open
+                ? 'Scan attendees’ QR tickets to check them in. The guest list updates automatically.'
+                : checkInMessage(checkIn)}
             </p>
           </div>
-          <QRScanner eventId={id} onCheckin={handleScanCheckin} />
+
+          <CheckInNotice
+            window_={checkIn}
+            onSet={setCheckInOverride}
+            busy={checkInBusy}
+            error={checkInError}
+          />
+
+          {checkIn.open && <QRScanner eventId={id} onCheckin={handleScanCheckin} />}
 
           {/* Recent check-ins */}
           {attendees.filter(a => a.checkedIn).length > 0 && (

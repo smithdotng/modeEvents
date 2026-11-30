@@ -31,6 +31,15 @@ export async function PUT(req, { params }) {
   const allowed = ['title','description','date','endDate','venue','address','capacity','coverImage','avatarsEnabled','frameImage','frameZone','status'];
   allowed.forEach(k => { if (body[k] !== undefined) event[k] = body[k]; });
 
+  // Reopening or closing check-in. Validated here rather than trusted, since
+  // an unknown value would otherwise be saved and then read as "not auto".
+  if (body.checkInOverride !== undefined) {
+    if (!['auto', 'open', 'closed'].includes(body.checkInOverride)) {
+      return NextResponse.json({ error: 'Invalid check-in setting.' }, { status: 400 });
+    }
+    event.checkInOverride = body.checkInOverride;
+  }
+
   // The RSVP form is sanitised rather than trusted verbatim.
   if (body.formFields !== undefined) {
     event.formFields = normalizeFormFields(body.formFields);

@@ -64,6 +64,19 @@ const EventSchema = new mongoose.Schema(
       default: 'published',
     },
 
+    /**
+     * Check-in closes on its own 12 hours after the event ends — see
+     * lib/checkIn.js. This lets the organiser override that: 'open' reopens a
+     * closed event so the record can still be corrected, 'closed' shuts the
+     * door early. 'auto' follows the schedule, which is what every event does
+     * unless somebody says otherwise.
+     */
+    checkInOverride: {
+      type: String,
+      enum: ['auto', 'open', 'closed'],
+      default: 'auto',
+    },
+
     // Admin-curated featured flag — shown on the public landing page
     featured: { type: Boolean, default: false, index: true },
   },
